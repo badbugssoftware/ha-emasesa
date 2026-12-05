@@ -103,8 +103,9 @@ cambios en el config flow.
 ## Tests
 
 Hay una batería de tests unitarios con **pytest** en `tests/`, que usa
-`pytest-homeassistant-custom-component` (esa dependencia es la que fija de facto la
-versión de Home Assistant contra la que se prueba) y `aioresponses` para simular la API.
+`pytest-homeassistant`, el paquete de pruebas oficial de Home Assistant (exige la versión
+exacta de Home Assistant con la que se publicó, así que fija contra cuál se prueba), y
+`aioresponses` para simular la API.
 
 ```bash
 python3 -m venv .venv-test

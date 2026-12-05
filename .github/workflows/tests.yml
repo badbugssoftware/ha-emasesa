@@ -42,8 +42,8 @@ jobs:
       - name: Instalar dependencias
         run: |
           python -m pip install --upgrade pip
-          # pytest-homeassistant-custom-component arrastra la versión de Home
-          # Assistant contra la que se prueba, así que esto tarda un rato.
+          # pytest-homeassistant arrastra la versión de Home Assistant contra
+          # la que se prueba, así que esto tarda un rato.
           python -m pip install -r requirements-test.txt
 
       - name: Tests
