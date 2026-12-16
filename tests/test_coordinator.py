@@ -42,13 +42,26 @@ from .conftest import (
 )
 
 MADRID = ZoneInfo("Europe/Madrid")
-PRECIO_ALTO = 2.5  # €/m³ al principio del ciclo (cuota fija muy repartida)
-PRECIO_BAJO = 1.8  # €/m³ más adelante: el precio efectivo BAJA
 
 
 # --------------------------------------------------------------------------- #
 # Fixtures
 # --------------------------------------------------------------------------- #
+class _StoreFalso:
+    """Sustituye al `Store` de Home Assistant: guarda en memoria."""
+
+    def __init__(self) -> None:
+        self.datos: dict[str, Any] | None = None
+        self.guardados = 0
+
+    async def async_load(self) -> dict[str, Any] | None:
+        return self.datos
+
+    async def async_save(self, datos: dict[str, Any]) -> None:
+        self.datos = dict(datos)
+        self.guardados += 1
+
+
 @pytest.fixture
 def stats_calls(monkeypatch) -> list[tuple[dict, list[dict]]]:
     """Captura las llamadas a `async_add_external_statistics`."""
@@ -79,6 +92,7 @@ def coordinator() -> EmasesaCoordinator:
     coord.latitude = None
     coord.longitude = None
     coord._last_stat = AsyncMock(return_value=None)
+    coord._coste_store = _StoreFalso()
     # Sondeo adaptativo, tal y como lo deja __init__.
     coord._intervalo_largo = SCAN_INTERVAL
     coord._intervalo_corto = SCAN_INTERVAL_ESPERA
@@ -202,7 +216,7 @@ async def test_import_statistics_ignora_entradas_incompletas(coordinator, stats_
 
 @pytest.mark.asyncio
 async def test_import_statistics_sin_dias_no_hace_nada(coordinator, stats_calls):
-    await coordinator._import_statistics([], PRECIO_ALTO)
+    await coordinator._import_statistics([], 12.34, "2026-07-01", [])
     assert stats_calls == []
     coordinator._last_stat.assert_not_awaited()
 
@@ -214,112 +228,375 @@ async def test_import_statistics_sin_puntos_no_hace_nada(coordinator, stats_call
 
 
 # --------------------------------------------------------------------------- #
-# Coste: acumulado por incrementos, nunca decreciente
+# Coste: diferencias del total del simulador, nunca decreciente
 # --------------------------------------------------------------------------- #
-@pytest.mark.asyncio
-async def test_coste_se_acumula_por_incrementos(coordinator, stats_calls, sample_day):
-    await coordinator._import_statistics([sample_day], PRECIO_ALTO)
+COSTE_ID = f"{DOMAIN}:{CONTRACT_ID}_water_cost"
+# Tarifa de ejemplo de la issue #4: cuota fija por día más precio por m³.
+CUOTA_DIA = 0.40
+PRECIO_M3 = 3.75
 
-    coste = _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water_cost")
-    metadata = next(
-        m for m, _ in stats_calls if m["statistic_id"].endswith("_water_cost")
-    )
+
+def _ultima_fila(coordinator, stats_calls) -> None:
+    """Hace que `_last_stat` devuelva la última fila de coste importada."""
+    coste = _by_id(stats_calls, COSTE_ID)
+    if coste:
+        coordinator._last_stat = AsyncMock(
+            return_value={
+                "sum": coste[-1]["sum"],
+                "start": coste[-1]["start"].timestamp(),
+            }
+        )
+
+
+def _dia(fecha: str, indice_inicial: int, litros: int) -> dict[str, Any]:
+    """Día con todo el consumo a las 12:00 (0 L: día sin consumo)."""
+    consumos = [0] * 24
+    consumos[12] = litros
+    return build_day(fecha, indice_inicial, consumos)
+
+
+async def _simular_periodo(coordinator, stats_calls, litros_por_dia: list[int]):
+    """Un sondeo por día con la tarifa de ejemplo, como en la issue #4.
+
+    Devuelve el total del simulador al final y la última 'sum' de coste.
+    """
+    desde = "2026-06-01"
+    inicio = datetime(2026, 6, 1)
+    indice = 100000
+    anterior = _dia("2026-05-31", indice, 0)
+    total_m3 = 0.0
+    total = 0.0
+    for n, litros in enumerate(litros_por_dia):
+        fecha = (inicio + timedelta(days=n)).strftime("%Y-%m-%d")
+        dia = _dia(fecha, indice, litros)
+        indice += litros
+        total_m3 += litros / LITERS_PER_M3
+        total = round(CUOTA_DIA * (n + 1) + PRECIO_M3 * total_m3, 2)
+        stats_calls.clear()
+        await coordinator._import_statistics([anterior, dia], total, desde, [])
+        _ultima_fila(coordinator, stats_calls)
+        anterior = dia
+    return total, coordinator._last_stat.return_value["sum"]
+
+
+@pytest.mark.asyncio
+async def test_instalacion_nueva_reparte_el_total_del_periodo(
+    coordinator, stats_calls, sample_day
+):
+    """Primera vez: el total del periodo en curso se reparte por m³."""
+    await coordinator._import_statistics([sample_day], 12.34, "2026-07-01", [])
+
+    metadata = next(m for m, _ in stats_calls if m["statistic_id"] == COSTE_ID)
     assert metadata["unit_of_measurement"] == "EUR"
     assert metadata["has_sum"] is True
 
+    coste = _by_id(stats_calls, COSTE_ID)
     # El primer punto sólo sirve de referencia para el delta: 24 horas -> 23 filas.
     assert len(coste) == 23
-
     sums = [s["sum"] for s in coste]
     assert _es_monotona(sums)
-    assert sums[0] >= 0.0
-    # 16 L = 0,016 m³ a 2,50 €/m³ = 0,04 €.
-    consumo_m3 = sample_day["consumo"] / LITERS_PER_M3
-    assert sums[-1] == pytest.approx(consumo_m3 * PRECIO_ALTO, abs=1e-4)
-    # 'state' y 'sum' coinciden (es un total acumulado).
+    assert sums[-1] == pytest.approx(12.34, abs=1e-4)
     assert all(s["state"] == s["sum"] for s in coste)
+    # Por m³: cada hora se lleva su parte del consumo del día.
+    agua = [s["sum"] for s in _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water")]
+    m3 = [b - a for a, b in zip(agua, agua[1:], strict=False)]
+    incrementos = [sums[0]] + [b - a for a, b in zip(sums, sums[1:], strict=False)]
+    for inc, m in zip(incrementos, m3, strict=True):
+        assert inc == pytest.approx(12.34 * m / sum(m3), abs=1e-3)
+    assert coordinator._coste_store.datos == {
+        "coste": 12.34,
+        "desde": "2026-07-01",
+        "arrastre": 0.0,
+    }
 
 
 @pytest.mark.asyncio
-async def test_sin_precio_no_hay_estadistica_de_coste(
+async def test_instalacion_nueva_no_cobra_dias_ya_facturados(coordinator, stats_calls):
+    """El simulador sólo cubre el periodo en curso: lo anterior queda a 0 €."""
+    await coordinator._import_statistics(
+        [day_2026_07_30(), day_2026_07_31()], 5.0, "2026-07-31", []
+    )
+    coste = _by_id(stats_calls, COSTE_ID)
+    inicio = datetime(2026, 7, 31, tzinfo=MADRID)
+    previas = [s for s in coste if s["start"] < inicio]
+    del_periodo = [s for s in coste if s["start"] >= inicio]
+
+    assert previas and del_periodo
+    assert all(s["sum"] == 0 for s in previas)
+    assert del_periodo[-1]["sum"] == pytest.approx(5.0, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_sin_coste_del_periodo_no_hay_estadistica_de_coste(
     coordinator, stats_calls, sample_day
 ):
-    await coordinator._import_statistics([sample_day], None)
-    assert _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water_cost") == []
+    await coordinator._import_statistics([sample_day])
+    assert _by_id(stats_calls, COSTE_ID) == []
     coordinator._last_stat.assert_not_awaited()
+    assert coordinator._coste_store.guardados == 0
 
 
 @pytest.mark.asyncio
-async def test_coste_nunca_decrece_al_reimportar_con_precio_menor(
+async def test_actualizacion_respeta_el_historico_y_toma_referencia(
     coordinator, stats_calls
 ):
-    """Regresión del bug de falsos resets del contador de coste.
+    """Al actualizar desde la versión del precio medio no se toca lo apuntado.
 
-    El precio efectivo €/m³ BAJA dentro del ciclo (la cuota fija se reparte
-    entre más m³). Si el coste se calculase como `indice_absoluto × precio`,
-    al reimportar días ya escritos la 'sum' bajaría y el panel de Energía lo
-    interpretaría como un reset del contador. Debe acumularse por incrementos.
+    El primer sondeo sólo toma el total del simulador como referencia; a partir
+    del siguiente se apunta lo que suba.
     """
-    # --- primera importación ------------------------------------------------
+    referencia = datetime(2026, 7, 30, 22, tzinfo=MADRID).timestamp()
+    coordinator._last_stat = AsyncMock(return_value={"sum": 50.0, "start": referencia})
     await coordinator._import_statistics(
-        [day_2026_07_30(), day_2026_07_31()], PRECIO_ALTO
+        [day_2026_07_30(), day_2026_07_31()], 20.0, "2026-07-01", []
     )
-    coste_1 = _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water_cost")
-    ultimo = coste_1[-1]
-    ultimo_sum = ultimo["sum"]
-    ultimo_ts = ultimo["start"].timestamp()
+    coste = _by_id(stats_calls, COSTE_ID)
+    assert coste
+    assert all(s["sum"] == pytest.approx(50.0) for s in coste)
+    assert coordinator._coste_store.datos["coste"] == 20.0
 
-    assert _es_monotona([s["sum"] for s in coste_1])
-    assert ultimo_sum == pytest.approx(0.105, abs=1e-4)  # 42 L a 2,50 €/m³
-
-    # --- segunda importación: mismos días + uno nuevo, precio MÁS BAJO ------
+    # Siguiente sondeo: el simulador ha subido 0,61 €.
+    _ultima_fila(coordinator, stats_calls)
     stats_calls.clear()
-    coordinator._last_stat = AsyncMock(
-        return_value={"sum": ultimo_sum, "start": ultimo_ts}
-    )
-    dia_nuevo = build_day(
-        "2026-08-01",
-        443601,
-        [0, 0, 0, 0, 0, 0, 2, 0],  # día en curso, parcial
-    )
+    dia_nuevo = build_day("2026-08-01", 443601, [0, 0, 0, 0, 0, 0, 2, 0])
     await coordinator._import_statistics(
-        [day_2026_07_30(), day_2026_07_31(), dia_nuevo], PRECIO_BAJO
+        [day_2026_07_31(), dia_nuevo], 20.61, "2026-07-01", []
     )
+    coste = _by_id(stats_calls, COSTE_ID)
+    assert coste[-1]["sum"] == pytest.approx(50.61, abs=1e-4)
 
-    coste_2 = _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water_cost")
-    assert coste_2, "debería haber filas nuevas de coste"
 
-    # 1) No se reescribe nada ya contabilizado.
-    assert all(s["start"].timestamp() > ultimo_ts for s in coste_2)
-    # 2) La serie continúa desde el último valor guardado y nunca decrece.
-    assert coste_2[0]["sum"] >= ultimo_sum
-    assert _es_monotona([ultimo_sum] + [s["sum"] for s in coste_2])
-    # 3) El delta del primer punto nuevo se mide contra el último índice del
-    #    día anterior, no contra cero (no hay salto artificial).
-    assert coste_2[0]["sum"] == pytest.approx(ultimo_sum, abs=1e-4)
-    # 4) El consumo nuevo (2 L) se cobra al precio nuevo.
-    assert coste_2[-1]["sum"] == pytest.approx(
-        ultimo_sum + (2 / LITERS_PER_M3) * PRECIO_BAJO, abs=1e-4
+@pytest.mark.asyncio
+async def test_solo_se_apunta_lo_que_sube_el_simulador(coordinator, stats_calls):
+    """Al reimportar días ya escritos no se reescribe nada ni se cobra dos veces."""
+    await coordinator._import_statistics(
+        [day_2026_07_30(), day_2026_07_31()], 10.0, "2026-07-01", []
     )
+    _ultima_fila(coordinator, stats_calls)
+    ultimo = coordinator._last_stat.return_value
+    assert ultimo["sum"] == pytest.approx(10.0, abs=1e-4)
 
-    # Demostración de por qué hacía falta: con el enfoque "índice × precio"
-    # la suma habría CAÍDO de golpe al bajar el precio -> falso reset.
-    indice_m3 = 443603 / LITERS_PER_M3
-    assert indice_m3 * PRECIO_BAJO < indice_m3 * PRECIO_ALTO
-
+    stats_calls.clear()
+    dia_nuevo = build_day("2026-08-01", 443601, [0, 0, 0, 0, 0, 0, 2, 0])
+    await coordinator._import_statistics(
+        [day_2026_07_30(), day_2026_07_31(), dia_nuevo], 10.6, "2026-07-01", []
+    )
+    coste = _by_id(stats_calls, COSTE_ID)
+    assert all(s["start"].timestamp() > ultimo["start"] for s in coste)
+    assert _es_monotona([ultimo["sum"]] + [s["sum"] for s in coste])
+    assert coste[-1]["sum"] == pytest.approx(10.6, abs=1e-4)
     # El consumo, en cambio, sí se reimporta entero (es idempotente).
-    consumo_2 = _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water")
-    assert len(consumo_2) == 24 + 24 + 8
+    assert len(_by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water")) == 24 + 24 + 8
+
+
+@pytest.mark.asyncio
+async def test_sin_consumo_la_cuota_fija_va_a_la_ultima_hora(coordinator, stats_calls):
+    coordinator._coste_store.datos = {"coste": 10.0, "desde": "2026-07-01"}
+    coordinator._last_stat = AsyncMock(return_value={"sum": 30.0, "start": 0.0})
+
+    await coordinator._import_statistics(
+        [_dia("2026-07-31", 1000, 0)], 10.4, "2026-07-01", []
+    )
+    coste = _by_id(stats_calls, COSTE_ID)
+    assert all(s["sum"] == pytest.approx(30.0) for s in coste[:-1])
+    assert coste[-1]["sum"] == pytest.approx(30.4, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    "litros_por_dia",
+    [
+        pytest.param([500] * 60, id="consumo-constante"),
+        pytest.param([0] * 30 + [1000] * 30, id="riego-al-final"),
+        pytest.param([1000] * 30 + [0] * 30, id="riego-al-principio"),
+        pytest.param([0] * 60, id="sin-consumo"),
+        pytest.param([0] * 30 + [400] * 30, id="vacaciones-al-principio"),
+        pytest.param([400] * 15 + [0] * 30 + [400] * 15, id="vacaciones-en-medio"),
+        pytest.param([400] * 30 + [0] * 30, id="vacaciones-al-final"),
+        pytest.param(
+            ([0] * 5 + [700] * 2) * 8 + [0] * 4, id="segunda-vivienda-fines-de-semana"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_la_suma_coincide_con_el_simulador(
+    coordinator, stats_calls, litros_por_dia
+):
+    """Los ejemplos de la issue #4: con cualquier forma de consumo, la suma de
+    la estadística es el total del simulador (antes, hasta un +52 % o un −100 %).
+    """
+    total, suma = await _simular_periodo(coordinator, stats_calls, litros_por_dia)
+    assert suma == pytest.approx(total, abs=1e-3)
+
+
+# --- Cambio de periodo ------------------------------------------------------ #
+# Hasta que se emite la factura, el simulador sigue contando desde el fin de la
+# anterior: los días entre el fin del periodo y la emisión están en el total
+# viejo y en el nuevo.
+FACTURA_ALTA = {
+    # Reemisión de la factura de alta: la más reciente por fecha de emisión,
+    # pero sin fechas de periodo.
+    "numero_factura": "PE0000000001",
+    "fecha_emision": "2026-08-02T00:00:00",
+    "fecha_fin_periodo": None,
+    "total_con_iva": 12.0,
+}
+FACTURA_ANTERIOR = {
+    "numero_factura": "PE0000000002",
+    "fecha_fin_periodo": "2026-05-28T00:00:00",
+    "total_con_iva": 60.0,
+}
+FACTURA_CIERRE = {
+    "numero_factura": "PE0000000003",
+    "fecha_fin_periodo": "2026-07-29T00:00:00",
+    "total_con_iva": 76.0,
+}
+
+
+@pytest.fixture
+def antes_de_la_factura(coordinator):
+    """Periodo viejo con 80 € ya apuntados (pasado el fin del periodo)."""
+    coordinator._coste_store.datos = {
+        "coste": 80.0,
+        "desde": "2026-05-28T00:00:00",
+        "arrastre": 0.0,
+    }
+    referencia = datetime(2026, 7, 29, 22, tzinfo=MADRID).timestamp()
+    coordinator._last_stat = AsyncMock(return_value={"sum": 100.0, "start": referencia})
+    return coordinator
+
+
+@pytest.mark.asyncio
+async def test_cambio_de_periodo_descuenta_lo_ya_apuntado(
+    antes_de_la_factura, stats_calls
+):
+    coordinator = antes_de_la_factura
+    await coordinator._import_statistics(
+        [day_2026_07_30(), day_2026_07_31()],
+        6.0,
+        "2026-07-29T00:00:00",
+        [FACTURA_ALTA, FACTURA_CIERRE, FACTURA_ANTERIOR],
+    )
+    coste = _by_id(stats_calls, COSTE_ID)
+    # 80 − 76 = 4 € ya apuntados de más: del nuevo total, 2 €.
+    assert coste[-1]["sum"] == pytest.approx(102.0, abs=1e-4)
+    assert coordinator._coste_store.datos == {
+        "coste": 6.0,
+        "desde": "2026-07-29T00:00:00",
+        "arrastre": 0.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cambio_de_periodo_espera_a_la_factura(antes_de_la_factura, stats_calls):
+    """Sin la factura del periodo cerrado no se sabe cuánto sobra: se espera."""
+    coordinator = antes_de_la_factura
+    await coordinator._import_statistics(
+        [day_2026_07_30(), day_2026_07_31()],
+        6.0,
+        "2026-07-29T00:00:00",
+        [FACTURA_ALTA, FACTURA_ANTERIOR],
+    )
+    assert _by_id(stats_calls, COSTE_ID) == []
+    assert _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water")
+    assert coordinator._coste_store.guardados == 0
+
+    # Llega la factura: se apunta todo lo pendiente de una vez.
+    stats_calls.clear()
+    await coordinator._import_statistics(
+        [day_2026_07_30(), day_2026_07_31()],
+        7.0,
+        "2026-07-29T00:00:00",
+        [FACTURA_CIERRE, FACTURA_ANTERIOR],
+    )
+    coste = _by_id(stats_calls, COSTE_ID)
+    assert coste[-1]["sum"] == pytest.approx(100.0 + 7.0 - 4.0, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_factura_por_debajo_de_lo_apuntado_se_arrastra(coordinator, stats_calls):
+    """Si se apuntó más que la factura, el exceso sale del periodo nuevo.
+
+    Pasa, por ejemplo, cuando el simulador redondea a un m³ más que la factura.
+    La 'sum' no baja: se queda quieta hasta absorberlo.
+    """
+    coordinator._coste_store.datos = {
+        "coste": 90.0,
+        "desde": "2026-05-28T00:00:00",
+        "arrastre": 0.0,
+    }
+    coordinator._last_stat = AsyncMock(return_value={"sum": 200.0, "start": 0.0})
+    factura = {**FACTURA_CIERRE, "total_con_iva": 85.0}
+    dias = [day_2026_07_30(), day_2026_07_31()]
+
+    await coordinator._import_statistics(dias, 2.0, "2026-07-29", [factura])
+    assert _by_id(stats_calls, COSTE_ID)[-1]["sum"] == pytest.approx(200.0)
+    assert coordinator._coste_store.datos["arrastre"] == pytest.approx(3.0)
+
+    _ultima_fila(coordinator, stats_calls)
+    stats_calls.clear()
+    dia_nuevo = build_day("2026-08-01", 443601, [0, 0, 0, 0, 0, 0, 2, 0])
+    await coordinator._import_statistics(
+        [day_2026_07_31(), dia_nuevo], 5.5, "2026-07-29", [factura]
+    )
+    coste = _by_id(stats_calls, COSTE_ID)
+    # 5,50 − 2 = 3,50 € nuevos, menos 3 € de arrastre.
+    assert coste[-1]["sum"] == pytest.approx(200.5, abs=1e-4)
+    assert coordinator._coste_store.datos["arrastre"] == 0.0
+    assert _es_monotona([200.0] + [s["sum"] for s in coste])
+
+
+@pytest.mark.asyncio
+async def test_si_el_total_baja_se_arrastra(coordinator, stats_calls):
+    """EMASESA corrige una lectura y el total baja: la 'sum' no puede bajar."""
+    coordinator._coste_store.datos = {"coste": 10.0, "desde": "2026-07-01"}
+    coordinator._last_stat = AsyncMock(return_value={"sum": 30.0, "start": 0.0})
+
+    await coordinator._import_statistics([day_2026_07_30()], 9.0, "2026-07-01", [])
+    coste = _by_id(stats_calls, COSTE_ID)
+    assert all(s["sum"] == pytest.approx(30.0) for s in coste)
+    assert coordinator._coste_store.datos == {
+        "coste": 9.0,
+        "desde": "2026-07-01",
+        "arrastre": 1.0,
+    }
+
+    _ultima_fila(coordinator, stats_calls)
+    stats_calls.clear()
+    await coordinator._import_statistics(
+        [day_2026_07_30(), day_2026_07_31()], 10.5, "2026-07-01", []
+    )
+    coste = _by_id(stats_calls, COSTE_ID)
+    assert coste[-1]["sum"] == pytest.approx(30.5, abs=1e-4)
+    assert coordinator._coste_store.datos["arrastre"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_sin_horas_nuevas_se_deja_para_el_siguiente_sondeo(
+    coordinator, stats_calls, sample_day
+):
+    """Si no hay dónde apuntarlo, no se guarda la referencia y no se pierde."""
+    coordinator._coste_store.datos = {"coste": 10.0, "desde": "2026-07-01"}
+    ultima = datetime(2026, 7, 31, 22, tzinfo=MADRID).timestamp()
+    coordinator._last_stat = AsyncMock(return_value={"sum": 30.0, "start": ultima})
+
+    await coordinator._import_statistics([sample_day], 10.4, "2026-07-01", [])
+    assert _by_id(stats_calls, COSTE_ID) == []
+    assert coordinator._coste_store.guardados == 0
+
+    stats_calls.clear()
+    dia_nuevo = build_day("2026-08-01", 443601, [0, 0, 0, 0, 0, 0, 2, 0])
+    await coordinator._import_statistics(
+        [sample_day, dia_nuevo], 11.0, "2026-07-01", []
+    )
+    assert _by_id(stats_calls, COSTE_ID)[-1]["sum"] == pytest.approx(31.0, abs=1e-4)
 
 
 @pytest.mark.asyncio
 async def test_coste_solo_consulta_la_estadistica_de_coste(
     coordinator, stats_calls, sample_day
 ):
-    await coordinator._import_statistics([sample_day], PRECIO_ALTO)
-    coordinator._last_stat.assert_awaited_once_with(
-        f"{DOMAIN}:{CONTRACT_ID}_water_cost"
-    )
+    await coordinator._import_statistics([sample_day], 12.34, "2026-07-01", [])
+    coordinator._last_stat.assert_awaited_once_with(COSTE_ID)
 
 
 @pytest.mark.asyncio
@@ -328,11 +605,61 @@ async def test_coste_no_baja_aunque_el_indice_retroceda(coordinator, stats_calls
     dia = day_2026_07_31()
     dia["detalle"][12]["indice"] = 443000
 
-    await coordinator._import_statistics([dia], PRECIO_ALTO)
-    coste = _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water_cost")
+    await coordinator._import_statistics([dia], 12.34, "2026-07-01", [])
+    coste = _by_id(stats_calls, COSTE_ID)
 
     assert _es_monotona([s["sum"] for s in coste])
     assert all(s["sum"] >= 0 for s in coste)
+
+
+@pytest.mark.asyncio
+async def test_el_simulador_se_consulta_tambien_sin_consumo(coordinator, sample_day):
+    """Con 0 m³ en el periodo también hay coste: la cuota fija."""
+    coordinator._coste_store = _StoreFalso()
+    coordinator.client.get_latest_consumption = AsyncMock(return_value=sample_day)
+    coordinator.client.get_meter_info = AsyncMock(return_value={})
+    coordinator.client.get_consumption = AsyncMock(return_value=[sample_day])
+    coordinator.client.get_consumption_valuation = AsyncMock(
+        return_value={"consumo": 0, "fechaFinUltimaFactura": "2026-07-29"}
+    )
+    coordinator.client.simulate_invoice = AsyncMock(return_value={"importe": 1.2})
+    coordinator.client.get_invoices = AsyncMock(return_value=[])
+    coordinator.client.get_reservoirs = AsyncMock(return_value={})
+    coordinator.client.get_network_actions = AsyncMock(return_value=[])
+    coordinator._import_statistics = AsyncMock()
+
+    datos = await coordinator._async_update_data()
+
+    assert coordinator.client.simulate_invoice.await_args.args[1] == 0
+    assert datos["coste_periodo_eur"] == pytest.approx(1.2)
+    coordinator._import_statistics.assert_awaited_once()
+    assert coordinator._import_statistics.await_args.args[1:] == (
+        1.2,
+        "2026-07-29",
+        [],
+    )
+
+
+def test_el_resumen_de_factura_es_el_de_la_ultima():
+    facturas = [
+        {
+            "numero_factura": "PE2",
+            "total_con_iva": 76.0,
+            "estado_cobro_codigo": "P",
+            "importe_pendiente": 76.0,
+        },
+        {
+            "numero_factura": "PE1",
+            "total_con_iva": 60.0,
+            "estado_cobro_codigo": "C",
+            "importe_pendiente": 0,
+        },
+    ]
+    resumen = coordinator_module._resumen_factura(facturas)
+    assert resumen["numero"] == "PE2"
+    assert resumen["importe"] == 76.0
+    assert resumen["pendiente_total"] == 76.0
+    assert coordinator_module._resumen_factura([]) == {}
 
 
 # --------------------------------------------------------------------------- #
@@ -375,12 +702,13 @@ def test_dst_sin_fold_las_dos_horas_02_colisionarian():
 
 @pytest.mark.asyncio
 async def test_dst_octubre_coste_tambien_es_monotono(coordinator, stats_calls):
-    await coordinator._import_statistics([day_dst_octubre()], PRECIO_ALTO)
+    await coordinator._import_statistics([day_dst_octubre()], 3.0, "2026-10-01", [])
     coste = _by_id(stats_calls, f"{DOMAIN}:{CONTRACT_ID}_water_cost")
 
     assert len(coste) == 24  # 25 puntos - el primero (referencia)
     assert len({s["start"] for s in coste}) == 24
     assert _es_monotona([s["sum"] for s in coste])
+    assert coste[-1]["sum"] == pytest.approx(3.0, abs=1e-4)
 
 
 # --------------------------------------------------------------------------- #
@@ -884,7 +1212,7 @@ async def test_la_estadistica_de_consumo_declara_su_clase_de_unidad(
     """
     from custom_components.emasesa.coordinator import _SOPORTA_UNIT_CLASS
 
-    await coordinator._import_statistics([sample_day], PRECIO_ALTO)
+    await coordinator._import_statistics([sample_day], 12.34, "2026-07-01", [])
 
     metadata, _ = stats_calls[0]
     if _SOPORTA_UNIT_CLASS:
@@ -902,7 +1230,7 @@ async def test_la_estadistica_de_coste_no_declara_clase_de_unidad(
     """El dinero no se convierte de unidad, así que su clase es nula."""
     from custom_components.emasesa.coordinator import _SOPORTA_UNIT_CLASS
 
-    await coordinator._import_statistics([sample_day], PRECIO_ALTO)
+    await coordinator._import_statistics([sample_day], 12.34, "2026-07-01", [])
 
     coste = next(m for m, _ in stats_calls if m["statistic_id"].endswith("_cost"))
     assert coste["unit_of_measurement"] == "EUR"

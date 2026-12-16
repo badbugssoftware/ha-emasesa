@@ -45,7 +45,7 @@ from .const import (
     PLATFORMS,
     REDES_SINAC,
 )
-from .coordinator import EmasesaCoordinator
+from .coordinator import EmasesaCoordinator, coste_store
 from .entity import LEGACY_RESERVOIR_DEVICE
 from .redes import cargar_limites, red_de
 
@@ -272,8 +272,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Al borrar el contrato, su aviso de marcar el suministro ya no tiene sentido."""
+    """Al borrar el contrato, limpia lo que quedaba suyo fuera de la entrada.
+
+    El aviso de marcar el suministro ya no tiene sentido, y el último total del
+    simulador guardado para el coste confundiría a una instalación nueva del
+    mismo contrato.
+    """
     ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_MARCAR_SUMINISTRO}_{entry.entry_id}")
+    contrato = entry.data.get(CONF_CONTRACT_ID)
+    if contrato is not None:
+        await coste_store(hass, str(contrato)).async_remove()
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
