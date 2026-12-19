@@ -15,6 +15,7 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.location import distance
@@ -141,6 +142,9 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.contract_id = str(contract_id)
         self.statistic_id = f"{DOMAIN}:{self.contract_id}_water"
         self.cost_statistic_id = f"{DOMAIN}:{self.contract_id}_water_cost"
+        # Último total del simulador ya contabilizado en la estadística de
+        # coste: hace falta entre reinicios para apuntar solo la diferencia.
+        self._coste_store: Store[dict[str, Any]] = coste_store(hass, self.contract_id)
         self.incident_radius_m = incident_radius_m
         # None = usar la ubicación de Home Assistant.
         self.latitude = latitude
@@ -223,14 +227,19 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "valoracion": valoracion.get("valoracion"),
                     "valoracion_texto": valoracion.get("texto"),
                 }
-                if consumo_periodo_m3 and f_ini:
+                # También con 0 m³: el simulador lo acepta y devuelve solo la
+                # cuota fija, que se cobra igual aunque no se gaste agua.
+                if consumo_periodo_m3 is not None and f_ini:
                     hoy = dt_util.now().date().strftime("%Y-%m-%d")
                     sim = await self.client.simulate_invoice(
                         self.contract_id, consumo_periodo_m3, f_ini, hoy
                     )
                     if isinstance(sim, dict) and sim.get("importe") is not None:
                         coste_periodo = round(float(sim["importe"]), 2)
-                        precio_m3 = round(coste_periodo / float(consumo_periodo_m3), 4)
+                        if float(consumo_periodo_m3) > 0:
+                            precio_m3 = round(
+                                coste_periodo / float(consumo_periodo_m3), 4
+                            )
             _LOGGER.debug(
                 "Coste periodo EMASESA: consumo=%s m3 importe=%s EUR "
                 "precio=%s EUR/m3 periodo=%s",
@@ -242,7 +251,11 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except EmasesaError as err:
             _LOGGER.warning("[EMASESA] no se pudo estimar el coste: %s", err)
 
-        # Importa las estadísticas (consumo + coste) ya con el precio €/m³.
+        # Las facturas se piden antes de importar: el coste las necesita cuando
+        # empieza un periodo nuevo (ver _incremento_coste).
+        facturas = await self._safe(self._fetch_invoices(), "facturas")
+
+        # Importa las estadísticas (consumo + coste).
         #
         # Blindado a propósito: escribir en el recorder no puede tumbar la
         # actualización entera. Si Home Assistant cambia lo que exige de los
@@ -252,7 +265,9 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # facturas, los embalses. Y esos datos siguen siendo válidos aunque el
         # histórico del panel de Energía no se pueda escribir.
         try:
-            await self._import_statistics(list(days_data.values()), precio_m3)
+            await self._import_statistics(
+                list(days_data.values()), coste_periodo, periodo.get("desde"), facturas
+            )
         except Exception:
             _LOGGER.exception(
                 "No se pudieron importar las estadísticas del contrato %s; "
@@ -261,7 +276,7 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
 
         # --- Extras (no críticos: si fallan, la integración sigue) ----------
-        factura = await self._safe(self._fetch_last_invoice(), "facturas") or {}
+        factura = _resumen_factura(facturas or [])
         embalses = await self._safe(self._fetch_reservoirs(), "embalses") or {}
         incidencias = (
             await self._safe(self._fetch_nearby_incidents(), "incidencias de red") or {}
@@ -376,9 +391,11 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         date_to = dt_util.now().date()
         date_from = date_to - timedelta(days=days)
         history = await self._fetch_history_chunked(date_from, date_to)
-        precio = (self.data or {}).get("precio_m3_eur")
+        # Solo consumo: el coste no se puede repartir hacia atrás. Las horas
+        # que se rellenen aquí quedan sin fila de coste, y el siguiente sondeo
+        # apunta lo que haya subido el total del simulador desde el anterior.
         await self._import_statistics(
-            [d for d in history if isinstance(d, dict) and d.get("fecha")], precio
+            [d for d in history if isinstance(d, dict) and d.get("fecha")]
         )
         _LOGGER.info("Histórico de EMASESA reimportado: %s días", days)
 
@@ -417,28 +434,9 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return None
 
-    async def _fetch_last_invoice(self) -> dict[str, Any]:
-        """Última factura emitida + deuda pendiente total."""
-        facturas = await self.client.get_invoices(self.contract_id, top=6)
-        if not facturas:
-            return {}
-        ultima = facturas[0]
-        pendiente = sum(
-            float(f.get("importe_pendiente") or 0)
-            for f in facturas
-            if str(f.get("estado_cobro_codigo", "")).upper() == "P"
-        )
-        return {
-            "numero": ultima.get("numero_factura"),
-            "importe": ultima.get("total_con_iva"),
-            "fecha_emision": ultima.get("fecha_emision"),
-            "estado_cobro": ultima.get("estado_cobro_texto"),
-            "consumo_m3": ultima.get("consumo"),
-            "dias": ultima.get("consumo_dias"),
-            "periodo_desde": ultima.get("fecha_inicio_periodo"),
-            "periodo_hasta": ultima.get("fecha_fin_periodo"),
-            "pendiente_total": round(pendiente, 2),
-        }
+    async def _fetch_invoices(self) -> list[dict[str, Any]]:
+        """Últimas facturas emitidas, de la más reciente a la más antigua."""
+        return await self.client.get_invoices(self.contract_id, top=6) or []
 
     async def _fetch_reservoirs(self) -> dict[str, Any]:
         """Embalses que abastecen a Sevilla (% de llenado conjunto)."""
@@ -634,7 +632,11 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             meta["unit_class"] = unit_class
 
     async def _import_statistics(
-        self, days: list[dict[str, Any]], precio_eur_m3: float | None = None
+        self,
+        days: list[dict[str, Any]],
+        coste_periodo: float | None = None,
+        periodo_desde: str | None = None,
+        facturas: list[dict[str, Any]] | None = None,
     ) -> None:
         """Convierte el detalle horario en estadísticas externas (panel Energía).
 
@@ -642,8 +644,9 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         suma absoluta en m³. Al ser un contador monotónico, la reimportación
         es idempotente y el panel de Energía calcula el consumo por diferencias.
 
-        Si se conoce el precio €/m³, importa además una estadística de COSTE
-        acumulado (€) para usarla como "entidad de costes totales" en Energía.
+        Si se conoce el coste del periodo (simulador oficial), importa además
+        una estadística de COSTE acumulado (€) para usarla como "entidad de
+        costes totales" en Energía. Ver _incremento_coste.
         """
         if not days:
             return
@@ -731,39 +734,50 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             )
 
-        # --- Coste: acumulado por INCREMENTOS, nunca reescribiendo el pasado ---
-        # El precio efectivo €/m³ cambia dentro del ciclo (la cuota fija se
-        # reparte entre más m³). Si el coste se derivase del índice absoluto
-        # (indice × precio_actual), al reimportar días ya escritos la 'sum'
-        # bajaría y el panel de Energía lo tomaría como reset del contador.
+        # --- Coste: diferencias del total del simulador, nunca reescribiendo
+        # el pasado ---------------------------------------------------------
+        # El simulador da el total del periodo hasta hoy. Antes se cobraba cada
+        # hora a m³ × (total ÷ m³ del periodo), un precio medio que lleva
+        # encima la cuota fija de todos los días pasados y que no se corrige
+        # después: con consumo irregular (riego, vacaciones) la suma se alejaba
+        # mucho del simulador, y sin consumo no se apuntaba ni la cuota fija.
+        # Apuntando solo lo que ha subido el total, la suma coincide con él.
         cost_stats: list[StatisticData] = []
-        if precio_eur_m3:
+        nuevo_guardado: dict[str, Any] | None = None
+        if coste_periodo is not None and periodo_desde:
             last_cost = await self._last_stat(self.cost_statistic_id)
-            if last_cost:
-                cost_sum = float(last_cost["sum"] or 0.0)
-                last_cost_ts = float(last_cost["start"])
-            else:
-                cost_sum = 0.0
-                last_cost_ts = None
+            cost_sum = float(last_cost["sum"] or 0.0) if last_cost else 0.0
+            last_cost_ts = float(last_cost["start"]) if last_cost else None
 
+            # Horas sin fila de coste todavía, con su consumo en m³. El primer
+            # punto solo sirve de referencia para el delta.
+            nuevas: list[tuple[datetime, float]] = []
             prev_l: float | None = None
             for start, indice_l in points:
-                ts = start.timestamp()
-                if last_cost_ts is not None and ts <= last_cost_ts:
-                    # Ya contabilizada: sirve solo de referencia para el delta.
-                    prev_l = indice_l
-                    continue
-                if prev_l is not None:
-                    delta_m3 = max(0.0, (indice_l - prev_l) / LITERS_PER_M3)
-                    cost_sum += delta_m3 * float(precio_eur_m3)
-                    cost_stats.append(
-                        StatisticData(
-                            start=start,
-                            state=round(cost_sum, 4),
-                            sum=round(cost_sum, 4),
-                        )
+                if prev_l is not None and (
+                    last_cost_ts is None or start.timestamp() > last_cost_ts
+                ):
+                    nuevas.append(
+                        (start, max(0.0, (indice_l - prev_l) / LITERS_PER_M3))
                     )
                 prev_l = indice_l
+
+            guardado = await self._coste_store.async_load() or {}
+            calculo = _incremento_coste(
+                guardado,
+                coste_periodo,
+                periodo_desde,
+                facturas or [],
+                primera_vez=last_cost is None,
+            )
+            # Sin horas nuevas no hay dónde apuntarlo, y si falta la factura
+            # del periodo cerrado aún no se sabe cuánto: se deja para el
+            # siguiente sondeo, que verá la diferencia acumulada.
+            if calculo is not None and nuevas:
+                incremento, nuevo_guardado = calculo
+                cost_stats = _repartir_coste(
+                    nuevas, incremento, cost_sum, periodo_desde, self._tz
+                )
 
         metadata = StatisticMetaData(
             has_sum=True,
@@ -786,6 +800,10 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # El dinero no se convierte de unidad: sin clase.
             self._completar_metadata(cost_meta, None)
             async_add_external_statistics(self.hass, cost_meta, cost_stats)
+        if nuevo_guardado is not None:
+            # Se guarda después de escribir: si algo falla antes, el siguiente
+            # sondeo vuelve a calcular la misma diferencia y no se pierde.
+            await self._coste_store.async_save(nuevo_guardado)
 
         _LOGGER.debug(
             "Importadas %d estadísticas de consumo en %s%s",
@@ -795,3 +813,119 @@ class EmasesaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if cost_stats
             else "",
         )
+
+
+def coste_store(hass: HomeAssistant, contract_id: str) -> Store[dict[str, Any]]:
+    """Almacén del último total del simulador contabilizado por contrato."""
+    return Store(hass, 1, f"{DOMAIN}.{contract_id}_coste")
+
+
+def _resumen_factura(facturas: list[dict[str, Any]]) -> dict[str, Any]:
+    """Última factura emitida + deuda pendiente total."""
+    if not facturas:
+        return {}
+    ultima = facturas[0]
+    pendiente = sum(
+        float(f.get("importe_pendiente") or 0)
+        for f in facturas
+        if str(f.get("estado_cobro_codigo", "")).upper() == "P"
+    )
+    return {
+        "numero": ultima.get("numero_factura"),
+        "importe": ultima.get("total_con_iva"),
+        "fecha_emision": ultima.get("fecha_emision"),
+        "estado_cobro": ultima.get("estado_cobro_texto"),
+        "consumo_m3": ultima.get("consumo"),
+        "dias": ultima.get("consumo_dias"),
+        "periodo_desde": ultima.get("fecha_inicio_periodo"),
+        "periodo_hasta": ultima.get("fecha_fin_periodo"),
+        "pendiente_total": round(pendiente, 2),
+    }
+
+
+def _incremento_coste(
+    guardado: dict[str, Any],
+    coste_periodo: float,
+    periodo_desde: str,
+    facturas: list[dict[str, Any]],
+    primera_vez: bool,
+) -> tuple[float, dict[str, Any]] | None:
+    """Cuánto coste nuevo apuntar desde el último sondeo contabilizado.
+
+    Devuelve el incremento (€) y lo que hay que guardar para el siguiente
+    sondeo, o None si todavía no se puede decidir.
+    """
+    referencia = {"coste": coste_periodo, "desde": periodo_desde, "arrastre": 0.0}
+    if not guardado:
+        if primera_vez:
+            # Integración recién instalada: lo que lleva el periodo en curso
+            # aún no está en ningún sitio; se reparte entre sus horas.
+            return coste_periodo, referencia
+        # Actualización desde una versión que cobraba con el precio medio:
+        # su histórico se respeta tal cual y se cuenta a partir de aquí.
+        return 0.0, referencia
+
+    anterior = float(guardado["coste"])
+    if periodo_desde == guardado["desde"]:
+        incremento = coste_periodo - anterior
+    else:
+        # Periodo nuevo. Hasta que se emite la factura, el simulador sigue
+        # contando desde la fecha anterior, así que los días entre el fin del
+        # periodo y la emisión están en los dos totales. Lo que el total viejo
+        # tenía de más sobre la factura ya está apuntado: se descuenta.
+        #
+        # La factura se busca por su fecha de fin: la más reciente no tiene por
+        # qué ser la del periodo (puede ser una refacturación o un alta, sin
+        # fechas de periodo). Si aún no aparece, se espera al siguiente sondeo.
+        factura = next(
+            (
+                f
+                for f in facturas
+                if str(f.get("fecha_fin_periodo") or "")[:10] == periodo_desde[:10]
+            ),
+            None,
+        )
+        if factura is None or factura.get("total_con_iva") is None:
+            return None
+        sobrante = anterior - float(factura["total_con_iva"])
+        incremento = coste_periodo - sobrante
+
+    # La 'sum' no puede bajar (Energía lo tomaría como un reinicio): lo que
+    # salga negativo se arrastra y se descuenta de los siguientes sondeos.
+    incremento -= float(guardado.get("arrastre") or 0.0)
+    referencia["arrastre"] = round(max(0.0, -incremento), 4)
+    return max(0.0, incremento), referencia
+
+
+def _repartir_coste(
+    nuevas: list[tuple[datetime, float]],
+    incremento: float,
+    cost_sum: float,
+    periodo_desde: str,
+    tz: Any,
+) -> list[StatisticData]:
+    """Reparte el incremento entre las horas nuevas según sus m³.
+
+    Si no hubo consumo, va entero a la última hora, para que la cuota fija no
+    se pierda. Solo cuentan las horas del periodo en curso: en el primer
+    arranque se importan días de periodos ya facturados, y el total del
+    simulador no los incluye.
+    """
+    inicio = datetime.fromisoformat(periodo_desde[:10]).replace(tzinfo=tz)
+    elegibles = {i for i, (start, _) in enumerate(nuevas) if start >= inicio}
+    if not elegibles:
+        elegibles = {len(nuevas) - 1}
+    total_m3 = sum(nuevas[i][1] for i in elegibles)
+    ultima = max(elegibles)
+
+    filas: list[StatisticData] = []
+    for i, (start, m3) in enumerate(nuevas):
+        if i in elegibles:
+            if total_m3 > 0:
+                cost_sum += incremento * m3 / total_m3
+            elif i == ultima:
+                cost_sum += incremento
+        filas.append(
+            StatisticData(start=start, state=round(cost_sum, 4), sum=round(cost_sum, 4))
+        )
+    return filas

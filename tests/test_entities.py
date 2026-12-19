@@ -994,3 +994,24 @@ async def test_marcar_el_suministro_en_configurar_tambien_vale(
     assert hass.data[DOMAIN][entry.entry_id].calidad.nombre_red == "Camas"
     assert estado(hass, "sensor", "calidad_cloro_libre").state == "0.8"
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_al_borrar_el_contrato_se_borra_su_referencia_de_coste(
+    hass: HomeAssistant,
+) -> None:
+    """El último total del simulador guardado no puede sobrevivir al contrato.
+
+    Si se quedase, una instalación nueva del mismo contrato lo tomaría por
+    suyo y apuntaría la diferencia con un total de hace meses.
+    """
+    from custom_components.emasesa.coordinator import coste_store
+
+    entry = await setup_integration(hass)
+    await coste_store(hass, CONTRACT_ID).async_save(
+        {"coste": 10.0, "desde": "2026-07-01", "arrastre": 0.0}
+    )
+
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert await coste_store(hass, CONTRACT_ID).async_load() is None

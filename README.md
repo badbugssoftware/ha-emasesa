@@ -275,7 +275,7 @@ Además de los sensores, la integración escribe dos **estadísticas externas** 
 | `statistic_id` | Unidad | Contenido |
 | --- | --- | --- |
 | `emasesa:<contrato>_water` | `m³` | Consumo acumulado del contador, hora a hora |
-| `emasesa:<contrato>_water_cost` | `EUR` | Coste acumulado, hora a hora, al precio efectivo del ciclo |
+| `emasesa:<contrato>_water_cost` | `EUR` | Coste acumulado, hora a hora: lo que sube el total del simulador en cada sondeo |
 
 > [!NOTE]
 > `<contrato>` es el **identificador interno del contrato** que devuelve la API, que
@@ -286,8 +286,17 @@ Además de los sensores, la integración escribe dos **estadísticas externas** 
 
 La importación del consumo es **idempotente**: se basa en el índice absoluto del contador,
 así que reimportar los mismos días no duplica consumo. El coste, en cambio, se acumula
-**por incrementos** y nunca reescribe el pasado, porque el precio efectivo va cambiando
-dentro del ciclo.
+**por incrementos** y nunca reescribe el pasado: en cada sondeo se apunta lo que ha subido
+el total del simulador desde el anterior, repartido entre las horas nuevas según sus m³
+(o en la última, si no hubo consumo). Así la suma del periodo coincide con el *Coste del
+periodo*, sea cual sea la forma del consumo, y la cuota fija también entra los días sin
+consumo.
+
+Al empezar un periodo, el simulador sigue contando desde la factura anterior hasta que se
+emite la nueva, así que los días entre el fin del periodo y la emisión estarían en los dos
+totales. Para no contarlos dos veces, el coste del periodo nuevo espera a esa factura y
+descuenta lo que ya se había apuntado de más sobre ella (o lo que faltaba). Si al
+descontarlo sale negativo, la suma se queda quieta hasta absorberlo: nunca baja.
 
 ## Requisitos
 
@@ -825,7 +834,7 @@ entradas. En el siguiente sondeo, la integración volverá a importar el histór
    del último *análisis de control*.
 6. **Estadísticas**: el índice acumulado del contador (en litros) se convierte a m³ y se
    escribe como suma monotónica en `emasesa:<contrato>_water`; el coste se acumula por
-   incrementos en `emasesa:<contrato>_water_cost`.
+   incrementos del total del simulador en `emasesa:<contrato>_water_cost`.
 
 Dos detalles que cuestan horas si no se saben, y que ya están resueltos en el código:
 
