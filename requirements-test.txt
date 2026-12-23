@@ -11,5 +11,9 @@
 # no pueden instalarse juntos.
 pytest
 pytest-asyncio
-pytest-homeassistant
+# El extra `bluetooth` no es porque usemos Bluetooth: el paquete simula siempre
+# partes de habluetooth, y sólo el extra fija la versión con la que se probó. Sin
+# él pip instala la última, y habluetooth 10 (20/12/2026) quitó una función que
+# el simulacro busca: fallaban todos los tests antes de empezar.
+pytest-homeassistant[bluetooth]
 aioresponses
